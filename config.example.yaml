@@ -1,0 +1,31 @@
+# Pluton Dream Memory — Example Configuration
+#
+# Add this to your ~/.hermes/config.yaml under the "memory" key.
+# All values shown below are defaults — you only need to specify
+# the ones you want to override.
+
+memory:
+  # Required: activate Pluton as the memory provider
+  provider: pluton
+
+  pluton:
+    # Minimum sessions before auto-triggering a dream consolidation cycle.
+    # Default: 5
+    session_threshold: 5
+
+    # Minimum turns (user messages) before auto-triggering.
+    # Default: 50
+    turn_threshold: 50
+
+    # Model routing for the cron consolidation job.
+    # "default" = inherit Hermes routing (whatever model the agent uses)
+    # "openrouter/free" = use OpenRouter's free tier routing
+    # Default: default
+    cron_model: default
+
+    # Model routing for FTS5 → LLM prefetch (per-turn knowledge retrieval).
+    # "compression" = use auxiliary compression task (configured via auxiliary.compression.*)
+    # "default" = inherit Hermes routing
+    # "openrouter/free" = use OpenRouter's free tier
+    # Default: compression
+    prefetch_model: compression

@@ -1,0 +1,11 @@
+name: pluton
+version: "4.1.0"
+description: "Pluton Dream Memory v4 — organic wiki knowledge base with 6 analytical perspectives, FTS5 search, LLM-powered prefetch, cron-driven consolidation"
+author: "Pluton Contributors"
+requires_env: []
+provides_tools:
+  - dream_search
+  - dream_status
+  - dream_cycle
+hooks:
+  - on_session_end
