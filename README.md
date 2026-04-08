@@ -89,9 +89,10 @@ The plugin is a **native Hermes Agent MemoryProvider** — it hooks into the age
 1. Clone this repo into the Hermes memory plugins directory:
 
 ```bash
-cd <hermes-agent-source>/plugins/memory/
-git clone https://github.com/Rybens92/pluton.git pluton
+git clone https://github.com/Rybens92/pluton.git ~/.hermes/hermes-agent/plugins/memory/pluton
 ```
+
+This is the default location. If Hermes was installed elsewhere, adjust the path to `<hermes-install>/plugins/memory/pluton`.
 
 2. Run the setup wizard:
 
