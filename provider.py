@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
-import os
+import re
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -22,13 +22,10 @@ from typing import Any, Dict, List, Optional
 from agent.memory_provider import MemoryProvider
 
 from .config import (
-    CONTEXT_FILE,
-    CONTEXT_DIR,
     CRON_JOB_NAME,
-    INBOX_DIR,
-    KNOWLEDGE_DIR,
     MODEL_PRESETS,
     PlutonState,
+    dream_paths,
     ensure_dream_dirs,
 )
 from .search import DreamSearchIndex
@@ -39,10 +36,13 @@ logger = logging.getLogger("pluton")
 PREFETCH_SEARCH_LIMIT = 8          # FTS5 results to fetch
 PREFETCH_MIN_RESULTS = 3           # fallback threshold
 PREFETCH_MAX_CHARS = 12000         # chunk text truncation
-PREFETCH_MAX_TOKENS = 300          # LLM response limit
+PREFETCH_MAX_TOKENS = 1024           # LLM response limit
 PREFETCH_TEMPERATURE = 0.2         # LLM temperature
 PREFETCH_TIMEOUT = 30.0            # LLM call timeout (seconds)
 PREFETCH_JOIN_TIMEOUT = 10.0       # thread join timeout (seconds)
+
+# -- State persistence --
+STATE_SAVE_INTERVAL = 10          # persist state.json every N turns
 
 # -- Context compression --
 CONTEXT_MAX_CHARS = 10000          # CONTEXT.md max size
@@ -107,7 +107,7 @@ DREAM_CYCLE_SCHEMA = {
 # CRON_PROMPT
 # ---------------------------------------------------------------------------
 
-CRON_PROMPT = (
+_CRON_PROMPT_TEMPLATE = (
     "You are Pluton v4.1, the Dream memory consolidation system for Hermes Agent.\n"
     "You maintain an ORGANIC WIKI of .md articles in a single folder that\n"
     "accumulates knowledge about the user extracted from chat sessions.\n"
@@ -133,7 +133,7 @@ CRON_PROMPT = (
     "\n"
     "PHASE 3: WIKI CURATION (DO THIS INLINE — do NOT delegate)\n"
     "You are the WIKI CURATOR. Do all file operations yourself.\n"
-    "Curate .md articles in ~/.hermes/memories/dream/01_knowledge/\n"
+    "Curate .md articles in {knowledge_dir}\n"
     "Every article gets FTS5-indexed and injected into future conversations.\n"
     "\n"
     "Analyze session data through 6 ANALYTICAL PERSPECTIVES:\n"
@@ -212,16 +212,16 @@ CRON_PROMPT = (
     "PHASE 4: COMPRESS TO CONTEXT (~20 sentences)\n"
     "Use delegate_task with toolsets=['file']:\n"
     "You are the CONTEXT COMPRESSOR for the Dream Memory system.\n"
-    "Read INDEX.md + all articles in ~/.hermes/memories/dream/01_knowledge/\n"
-    "and ~/.hermes/memories/dream/02_context/CONTEXT.md (current).\n"
+    "Read INDEX.md + all articles in {knowledge_dir}\n"
+    "and {context_file} (current).\n"
     "Compress wiki into CONTEXT.md. Target: ~20 sentences, max 10000 chars.\n"
     "Priority: corrections > hard constraints > active projects > preferences > relationships > trajectory.\n"
     "No markdown headers. Dense, factual, no filler. Most important first.\n"
     "Do NOT invent information.\n"
-    "Write to ~/.hermes/memories/dream/02_context/CONTEXT.md\n"
+    "Write to {context_file}\n"
     "\n"
     "PHASE 5: WRITE STATE\n"
-    "Write dream state to ~/.hermes/memories/dream/state.json:\n"
+    "Write dream state to {state_file}:\n"
     "last_consolidation=ISO timestamp, consolidations_run=incremented,\n"
     "sessions_since_consolidation=0, turns_since_consolidation=0.\n"
     "\n"
@@ -232,7 +232,6 @@ CRON_PROMPT = (
     "NOTE: FTS5 search index auto-rebuilds on next session start when stale.\n"
     "No manual rebuild needed."
 )
-
 
 # ---------------------------------------------------------------------------
 # PlutonMemoryProvider
@@ -247,13 +246,18 @@ class PlutonMemoryProvider(MemoryProvider):
     def __init__(self) -> None:
         """Initialize internal state: caches, locks, and thread references."""
         self._state: Optional[PlutonState] = None
+        self._paths = dream_paths()
         self._context_cache: str = ""
+        self._article_count: int = 0
         self._search_index: Optional[DreamSearchIndex] = None
         self._hermes_home: str = ""
         self._prefetch_result: str = ""
         self._prefetch_lock = threading.Lock()
         self._prefetch_thread: Optional[threading.Thread] = None
+        self._prefetch_seq: int = 0
         self._state_lock = threading.Lock()
+        self._prefetch_task: str = "compression"
+        self._cron_model_override: Dict[str, str] = {}
 
     @property
     def name(self) -> str:
@@ -311,25 +315,30 @@ class PlutonMemoryProvider(MemoryProvider):
         """Full initialization: load state, apply config, ensure dirs, build FTS5 index, sync cron job."""
         self._hermes_home = kwargs.get("hermes_home", "")
         if not self._hermes_home:
-            from hermes_constants import get_hermes_home
-            self._hermes_home = str(get_hermes_home())
+            try:
+                from hermes_constants import get_hermes_home
+                self._hermes_home = str(get_hermes_home())
+            except ImportError:
+                self._hermes_home = str(Path.home() / ".hermes")
 
-        self._state = PlutonState.load()
+        self._paths = dream_paths(self._hermes_home)
+
+        self._state = PlutonState.load(hermes_home=self._hermes_home)
         self._apply_config()
-        ensure_dream_dirs()
+        ensure_dream_dirs(hermes_home=self._hermes_home)
         self._load_context()
 
-        db_path = Path(self._hermes_home) / "memories" / "dream" / "dream_search.db"
+        db_path = self._paths.dream_dir / "dream_search.db"
         self._search_index = DreamSearchIndex(db_path)
 
-        if KNOWLEDGE_DIR.exists() and self._is_index_stale(db_path):
-            logger.info("FTS5 index stale, rebuilding from %s", KNOWLEDGE_DIR)
-            self._search_index.rebuild(KNOWLEDGE_DIR)
-            # SQLite WAL may not update file mtime, force it
+        knowledge_dir = self._paths.knowledge_dir
+        if knowledge_dir.exists() and self._is_index_stale(db_path):
+            logger.info("FTS5 index stale, rebuilding from %s", knowledge_dir)
+            self._search_index.rebuild(knowledge_dir)
             db_path.touch()
-        elif self._search_index.chunk_count() == 0 and KNOWLEDGE_DIR.exists():
-            logger.info("FTS5 index empty, building from %s", KNOWLEDGE_DIR)
-            self._search_index.rebuild(KNOWLEDGE_DIR)
+        elif self._search_index.chunk_count() == 0 and knowledge_dir.exists():
+            logger.info("FTS5 index empty, building from %s", knowledge_dir)
+            self._search_index.rebuild(knowledge_dir)
             db_path.touch()
 
         self._ensure_cron_job()
@@ -378,7 +387,7 @@ class PlutonMemoryProvider(MemoryProvider):
             if not db_path.exists():
                 return True
             db_mtime = db_path.stat().st_mtime
-            knowledge_dir = Path(self._hermes_home) / "memories" / "dream" / "01_knowledge"
+            knowledge_dir = self._paths.knowledge_dir
             if not knowledge_dir.exists():
                 return False
             for f in knowledge_dir.iterdir():
@@ -391,7 +400,7 @@ class PlutonMemoryProvider(MemoryProvider):
 
     def _load_context(self) -> None:
         """Load and cache CONTEXT.md contents into _context_cache."""
-        context_path = Path(self._hermes_home) / "memories" / "dream" / "02_context" / "CONTEXT.md"
+        context_path = self._paths.context_file
         if context_path.exists():
             try:
                 self._context_cache = context_path.read_text(encoding="utf-8").strip()
@@ -399,6 +408,13 @@ class PlutonMemoryProvider(MemoryProvider):
                 self._context_cache = ""
         else:
             self._context_cache = ""
+        # Cache article count
+        knowledge_dir = self._paths.knowledge_dir
+        if knowledge_dir.exists():
+            self._article_count = sum(
+                1 for f in knowledge_dir.iterdir()
+                if f.is_file() and not f.name.startswith(".") and f.name != "INDEX.md"
+            )
 
     # -- System prompt --
 
@@ -418,14 +434,7 @@ class PlutonMemoryProvider(MemoryProvider):
         else:
             parts.append("No consolidation yet - waiting for sufficient session data.")
 
-        knowledge_dir = Path(self._hermes_home) / "memories" / "dream" / "01_knowledge"
-        article_count = 0
-        if knowledge_dir.exists():
-            article_count = sum(
-                1 for f in knowledge_dir.iterdir()
-                if f.is_file() and not f.name.startswith(".") and f.name != "INDEX.md"
-            )
-        parts.append(f"Wiki: {article_count} articles")
+        parts.append(f"Wiki: {self._article_count} articles")
 
         if self._context_cache:
             parts.append("")
@@ -452,7 +461,14 @@ class PlutonMemoryProvider(MemoryProvider):
         if not query or not query.strip():
             return
 
-        def _background_search():
+        # Join any previous thread before starting a new one
+        if self._prefetch_thread and self._prefetch_thread.is_alive():
+            self._prefetch_thread.join(timeout=2.0)
+
+        self._prefetch_seq += 1
+        seq = self._prefetch_seq
+
+        def _background_search() -> None:
             try:
                 chunks = []
                 if self._search_index:
@@ -460,7 +476,8 @@ class PlutonMemoryProvider(MemoryProvider):
 
                 if not chunks:
                     with self._prefetch_lock:
-                        self._prefetch_result = ""
+                        if seq == self._prefetch_seq:
+                            self._prefetch_result = ""
                     return
 
                 from agent.auxiliary_client import call_llm, extract_content_or_reasoning
@@ -473,7 +490,7 @@ class PlutonMemoryProvider(MemoryProvider):
                 #   "compression"  -> auxiliary task (default, configured via auxiliary.compression.*)
                 #   "default"      -> inherit Hermes routing (no task, no overrides)
                 #   "openrouter/free" -> explicit model + provider
-                prefetch_task = getattr(self, "_prefetch_task", "compression")
+                prefetch_task = self._prefetch_task
                 call_kwargs = dict(
                     messages=[
                         {
@@ -511,12 +528,14 @@ class PlutonMemoryProvider(MemoryProvider):
                 result = extract_content_or_reasoning(response) or ""
 
                 with self._prefetch_lock:
-                    self._prefetch_result = result.strip()
+                    if seq == self._prefetch_seq:
+                        self._prefetch_result = result.strip()
 
             except Exception as e:
                 logger.debug("Pluton prefetch failed: %s", e)
                 with self._prefetch_lock:
-                    self._prefetch_result = ""
+                    if seq == self._prefetch_seq:
+                        self._prefetch_result = ""
 
         self._prefetch_thread = threading.Thread(
             target=_background_search,
@@ -528,12 +547,14 @@ class PlutonMemoryProvider(MemoryProvider):
     # -- Sync --
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
-        """Increment turn counter and persist state after each exchange."""
+        """Increment turn counter and persist state periodically."""
         if not self._state:
             return
         with self._state_lock:
             self._state.turns_since_consolidation += 1
-            self._state.save()
+            should_save = self._state.turns_since_consolidation % STATE_SAVE_INTERVAL == 0
+        if should_save:
+            self._state.save(hermes_home=self._hermes_home)
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
         """Increment session counter and auto-trigger dream cycle when threshold is met."""
@@ -541,8 +562,8 @@ class PlutonMemoryProvider(MemoryProvider):
             return
         with self._state_lock:
             self._state.sessions_since_consolidation += 1
-            self._state.save()
             should_trigger = self._state.should_consolidate()
+        self._state.save(hermes_home=self._hermes_home)
 
         if should_trigger:
             logger.info(
@@ -571,7 +592,7 @@ class PlutonMemoryProvider(MemoryProvider):
     def _handle_dream_search(self, args: Dict[str, Any]) -> str:
         """Execute FTS5 search against the knowledge base and return matching chunks."""
         query = args.get("query", "")
-        limit = int(args.get("limit", 10))
+        limit = max(1, min(int(args.get("limit", 10)), 50))
         if not query:
             return json.dumps({"error": "query is required"})
         if not self._search_index:
@@ -584,87 +605,111 @@ class PlutonMemoryProvider(MemoryProvider):
             "count": len(results),
         }, ensure_ascii=False)
 
+    # -- Wiki analysis helpers --
+
+    @staticmethod
+    def _collect_wiki_pages(knowledge_dir: Path) -> Dict[str, Any]:
+        """Scan knowledge dir and return page metadata.
+
+        Returns dict with keys: articles, chars, has_index, has_log,
+        page_names (set), page_texts (dict), retired (int).
+        """
+        result: Dict[str, Any] = {
+            "articles": 0,
+            "chars": 0,
+            "retired": 0,
+            "has_index": False,
+            "has_log": False,
+            "page_names": set(),
+            "page_texts": {},
+        }
+        if not knowledge_dir.exists():
+            return result
+
+        for f in knowledge_dir.iterdir():
+            if not f.is_file() or f.name.startswith("."):
+                continue
+            result["articles"] += 1
+            try:
+                text = f.read_text(encoding="utf-8")
+                result["chars"] += len(text)
+                if f.name == "INDEX.md":
+                    result["has_index"] = True
+                    continue
+                if f.name == "log.md":
+                    result["has_log"] = True
+                    continue
+                if text.lstrip().startswith("[RETIRED]"):
+                    result["retired"] += 1
+                page_name = f.stem
+                result["page_names"].add(page_name)
+                result["page_texts"][page_name] = text
+            except Exception:
+                pass
+        return result
+
+    @staticmethod
+    def _lint_wiki(
+        page_texts: Dict[str, str],
+        all_page_names: set,
+    ) -> Dict[str, Any]:
+        """Validate frontmatter and wikilinks across wiki pages.
+
+        Returns dict with keys: frontmatter_ok (str "N/M"),
+        broken_wikilinks (list), orphan_pages (list).
+        """
+        fm_ok = 0
+        fm_total = 0
+        broken_wikilinks: List[str] = []
+        orphan_pages: List[str] = []
+
+        outbound: Dict[str, set] = {name: set() for name in all_page_names}
+        inbound: Dict[str, set] = {name: set() for name in all_page_names}
+
+        for page_name, text in page_texts.items():
+            fm_total += 1
+            if text.startswith("---"):
+                fm_ok += 1
+            for match in re.finditer(r'\[\[([^\]]+)\]\]', text):
+                target = match.group(1).strip()
+                outbound[page_name].add(target)
+                if target in inbound:
+                    inbound[target].add(page_name)
+
+        for page_name, targets in outbound.items():
+            for target in targets:
+                if target not in all_page_names:
+                    broken_wikilinks.append(f"{page_name} -> {target}")
+
+        for page_name in all_page_names:
+            if not inbound.get(page_name) and not outbound.get(page_name):
+                orphan_pages.append(page_name)
+
+        return {
+            "frontmatter_ok": f"{fm_ok}/{fm_total}",
+            "broken_wikilinks": broken_wikilinks[:10],
+            "orphan_pages": orphan_pages[:10],
+        }
+
     def _handle_dream_status(self) -> str:
         """Return consolidation status, wiki stats, frontmatter lint, and wikilink validation."""
         if not self._state:
             return json.dumps({"error": "Provider not initialized"})
 
         state = self._state
-        dream_dir = Path(self._hermes_home) / "memories" / "dream"
-        knowledge_dir = dream_dir / "01_knowledge"
+        knowledge_dir = self._paths.knowledge_dir
 
-        wiki_articles = 0
-        wiki_chars = 0
-        wiki_retired = 0
-        wiki_has_index = False
-        wiki_has_log = False
-        fm_ok = 0
-        fm_total = 0
-        broken_wikilinks = []
-        orphan_pages = []
+        wiki = self._collect_wiki_pages(knowledge_dir)
+        lint = self._lint_wiki(wiki["page_texts"], wiki["page_names"])
 
-        # Collect all wiki page names for wikilink validation
-        all_page_names = set()
-        page_texts = {}
-
-        if knowledge_dir.exists():
-            for f in knowledge_dir.iterdir():
-                if not f.is_file() or f.name.startswith("."):
-                    continue
-                wiki_articles += 1
-                try:
-                    text = f.read_text(encoding="utf-8")
-                    wiki_chars += len(text)
-                    if f.name == "INDEX.md":
-                        wiki_has_index = True
-                        continue
-                    if f.name == "log.md":
-                        wiki_has_log = True
-                        continue
-                    page_name = f.stem  # filename without .md
-                    all_page_names.add(page_name)
-                    page_texts[page_name] = text
-                except Exception:
-                    pass
-
-            # Lint: frontmatter + wikilinks
-            import re
-            outbound_links = {name: set() for name in all_page_names}
-            inbound_links = {name: set() for name in all_page_names}
-
-            for page_name, text in page_texts.items():
-                # Frontmatter check
-                fm_total += 1
-                if text.startswith("---"):
-                    fm_ok += 1
-
-                # Extract [[wikilinks]]
-                for match in re.finditer(r'\[\[([^\]]+)\]\]', text):
-                    target = match.group(1).strip()
-                    outbound_links[page_name].add(target)
-                    if target in inbound_links:
-                        inbound_links[target].add(page_name)
-
-            # Broken wikilinks: link target doesn't exist
-            for page_name, targets in outbound_links.items():
-                for target in targets:
-                    if target not in all_page_names:
-                        broken_wikilinks.append(f"{page_name} -> {target}")
-
-            # Orphan pages: no inbound links
-            for page_name in all_page_names:
-                if not inbound_links.get(page_name) and not outbound_links.get(page_name):
-                    orphan_pages.append(page_name)
+        real_articles = wiki["articles"]
+        if wiki["has_index"]:
+            real_articles -= 1
+        if wiki["has_log"]:
+            real_articles -= 1
 
         context_chars = len(self._context_cache)
         index_chunks = self._search_index.chunk_count() if self._search_index else 0
-
-        # Count real articles (exclude INDEX.md, log.md)
-        real_articles = wiki_articles
-        if wiki_has_index:
-            real_articles -= 1
-        if wiki_has_log:
-            real_articles -= 1
 
         return json.dumps({
             "success": True,
@@ -678,14 +723,14 @@ class PlutonMemoryProvider(MemoryProvider):
             "ready": state.should_consolidate(),
             "wiki": {
                 "articles": real_articles,
-                "chars": wiki_chars,
-                "retired": wiki_retired,
-                "has_index": wiki_has_index,
-                "has_log": wiki_has_log,
-                "frontmatter_ok": f"{fm_ok}/{fm_total}",
+                "chars": wiki["chars"],
+                "retired": wiki["retired"],
+                "has_index": wiki["has_index"],
+                "has_log": wiki["has_log"],
+                "frontmatter_ok": lint["frontmatter_ok"],
                 "lint": {
-                    "broken_wikilinks": broken_wikilinks[:10],
-                    "orphan_pages": orphan_pages[:10],
+                    "broken_wikilinks": lint["broken_wikilinks"],
+                    "orphan_pages": lint["orphan_pages"],
                 },
             },
             "context": {"chars": context_chars, "max": CONTEXT_MAX_CHARS},
@@ -694,8 +739,8 @@ class PlutonMemoryProvider(MemoryProvider):
         }, ensure_ascii=False, indent=2)
 
     def _handle_dream_cycle(self) -> str:
-        """Return the full CRON_PROMPT for manual dream cycle orchestration."""
-        return CRON_PROMPT
+        """Return the full cron prompt for manual dream cycle orchestration."""
+        return self._resolve_cron_prompt(self._hermes_home)
 
     # -- Cron --
 
@@ -713,6 +758,16 @@ class PlutonMemoryProvider(MemoryProvider):
         except Exception as e:
             logger.warning("Failed to trigger dream cycle: %s", e)
 
+    @staticmethod
+    def _resolve_cron_prompt(hermes_home: str) -> str:
+        """Format the cron prompt template with resolved filesystem paths."""
+        dream_dir = Path(hermes_home or Path.home() / ".hermes") / "memories" / "dream"
+        return _CRON_PROMPT_TEMPLATE.format(
+            knowledge_dir=dream_dir / "01_knowledge",
+            context_file=dream_dir / "02_context" / "CONTEXT.md",
+            state_file=dream_dir / "state.json",
+        )
+
     def _ensure_cron_job(self) -> None:
         """Create or update the dream consolidation cron job, syncing prompt and model config."""
         try:
@@ -721,15 +776,17 @@ class PlutonMemoryProvider(MemoryProvider):
             logger.debug("cron module not available - skipping cron setup")
             return
 
+        resolved_prompt = self._resolve_cron_prompt(self._hermes_home)
+
         # Build model override kwargs from preset (empty dict = inherit Hermes routing)
-        model_kwargs = dict(self._cron_model_override) if hasattr(self, "_cron_model_override") else {}
+        model_kwargs = dict(self._cron_model_override)
 
         for job in list_jobs(include_disabled=True):
             if job.get("name") == CRON_JOB_NAME:
                 updates = {}
                 existing_prompt = job.get("prompt", "")
-                if existing_prompt != CRON_PROMPT:
-                    updates["prompt"] = CRON_PROMPT
+                if existing_prompt != resolved_prompt:
+                    updates["prompt"] = resolved_prompt
                 # Sync model/provider if preset changed
                 for key in ("model", "provider", "base_url"):
                     if key in model_kwargs and job.get(key) != model_kwargs[key]:
@@ -746,7 +803,7 @@ class PlutonMemoryProvider(MemoryProvider):
 
         try:
             create_job(
-                prompt=CRON_PROMPT,
+                prompt=resolved_prompt,
                 schedule="every 6h",
                 name=CRON_JOB_NAME,
                 repeat=0,
@@ -768,8 +825,8 @@ class PlutonMemoryProvider(MemoryProvider):
     def shutdown(self) -> None:
         """Persist state, close search index, and wait for in-flight prefetch thread."""
         if self._state:
-            self._state.save()
+            self._state.save(hermes_home=self._hermes_home)
         if self._search_index:
             self._search_index.close()
         if self._prefetch_thread and self._prefetch_thread.is_alive():
-            self._prefetch_thread.join(timeout=2.0)
+            self._prefetch_thread.join(timeout=PREFETCH_TIMEOUT)

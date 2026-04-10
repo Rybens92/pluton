@@ -17,12 +17,23 @@ Bootstrap:
   on fresh install — zero manual setup required.
 """
 
-from .provider import PlutonMemoryProvider
-
 __all__ = ["PlutonMemoryProvider"]
+
+
+def __getattr__(name: str):
+    """Lazy import — PlutonMemoryProvider loads only when accessed.
+
+    This allows ``import pluton`` to succeed without the Hermes
+    ``agent`` package (needed for standalone testing, linting, etc.).
+    """
+    if name == "PlutonMemoryProvider":
+        from .provider import PlutonMemoryProvider
+        return PlutonMemoryProvider
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def register(ctx) -> None:
     """Plugin entry point — register the memory provider."""
+    from .provider import PlutonMemoryProvider
     provider = PlutonMemoryProvider()
     ctx.register_memory_provider(provider)

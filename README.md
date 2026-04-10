@@ -117,6 +117,40 @@ See `config.example.yaml` for all options with documentation.
 | `cron_model` | `default` | Model for cron consolidation job |
 | `prefetch_model` | `compression` | Model for per-turn knowledge retrieval |
 
+## Development
+
+### Running Tests
+
+Tests run standalone — no Hermes Agent dependency required.
+
+```bash
+# Create venv and install dev dependencies
+python -m venv .venv && source .venv/bin/activate
+pip install pytest
+
+# Run the test suite
+python -m pytest tests/ -v
+```
+
+37 tests cover:
+- `config.py` — PlutonState serialization, atomic saves, consolidation thresholds, DreamPaths resolution, directory bootstrap
+- `search.py` — DreamSearchIndex rebuild, FTS5 search, chunk management, edge cases, bounded fallback
+
+### Project Structure
+
+```
+pluton/
+  __init__.py        Plugin registration (lazy Hermes imports)
+  config.py          PlutonState, DreamPaths, ensure_dream_dirs bootstrap
+  search.py          DreamSearchIndex (FTS5)
+  provider.py        PlutonMemoryProvider (requires Hermes)
+  plugin.yaml        Plugin metadata for Hermes Agent
+  config.example.yaml Example configuration
+  tests/
+    test_config.py   18 tests for config + state + paths
+    test_search.py   19 tests for search index
+```
+
 ## Design Principles
 
 - **LLM as curator, not code** — Knowledge extraction and wiki curation are LLM-driven judgments, not deterministic rules. Code handles mechanics (FTS5, scheduling, file I/O).

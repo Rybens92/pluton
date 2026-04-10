@@ -8,10 +8,11 @@ Supports keyword pre-filtering for the prefetch pipeline.
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 import threading
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("pluton")
 
@@ -69,46 +70,43 @@ class DreamSearchIndex:
     def rebuild(self, summary_dir: Path) -> int:
         """Rebuild the index from all files in summary_dir.
 
-        Splits each file into paragraph-sized chunks for better FTS5 granularity.
+        Uses a single transaction (DELETE + INSERTs + commit) so the index
+        is never left empty if the process crashes mid-rebuild.
         Returns number of chunks indexed.
         """
         conn = self._get_conn()
-        with self._lock:
-            conn.execute("DELETE FROM summary_chunks")
-            conn.commit()
-
         chunk_count = 0
         if not summary_dir.is_dir():
             return 0
 
-        for fpath in sorted(summary_dir.iterdir()):
-            if not fpath.is_file() or fpath.name.startswith("."):
-                continue
-            try:
-                text = fpath.read_text(encoding="utf-8")
-                # Extract frontmatter tags and prepend to content for FTS5 search
-                fm = self._parse_frontmatter(text)
-                tag_prefix = ""
-                if fm.get("tags"):
-                    tag_prefix = "Tags: " + " ".join(fm["tags"]) + "\n\n"
-            except Exception:
-                continue
+        with self._lock:
+            conn.execute("DELETE FROM summary_chunks")
 
-            # Split into paragraph-level chunks
-            chunks = self._split_into_chunks(text, max_chars=2000)
-            for i, chunk in enumerate(chunks):
-                # Prepend tags to first chunk for FTS5 searchability
-                effective_chunk = (tag_prefix + chunk) if i == 0 else chunk
-                section = self._extract_header(effective_chunk)
-                with self._lock:
+            for fpath in sorted(summary_dir.iterdir()):
+                if not fpath.is_file() or fpath.name.startswith("."):
+                    continue
+                try:
+                    text = fpath.read_text(encoding="utf-8")
+                    fm = self._parse_frontmatter(text)
+                    tag_prefix = ""
+                    if fm.get("tags"):
+                        tag_prefix = "Tags: " + " ".join(fm["tags"]) + "\n\n"
+                except Exception:
+                    continue
+
+                chunks = self._split_into_chunks(text, max_chars=2000)
+                if not chunks:
+                    continue
+                for i, chunk in enumerate(chunks):
+                    effective_chunk = (tag_prefix + chunk) if i == 0 else chunk
+                    section = self._extract_header(effective_chunk)
                     conn.execute(
                         "INSERT INTO summary_chunks (file_name, section, content, char_offset) "
                         "VALUES (?, ?, ?, ?)",
                         (fpath.name, section, effective_chunk, i * 2000),
                     )
-            chunk_count += len(chunks)
+                chunk_count += len(chunks)
 
-        with self._lock:
             conn.commit()
 
         logger.info("Dream search index rebuilt: %d chunks from %s", chunk_count, summary_dir)
@@ -199,7 +197,9 @@ class DreamSearchIndex:
                 # Handle oversized paragraphs
                 if len(para) > max_chars:
                     for i in range(0, len(para), max_chars):
-                        chunks.append(para[i : i + max_chars].strip())
+                        chunk = para[i : i + max_chars].strip()
+                        if chunk:
+                            chunks.append(chunk)
                     current = ""
                 else:
                     current = para
@@ -207,7 +207,7 @@ class DreamSearchIndex:
                 current = current + "\n\n" + para if current else para
         if current.strip():
             chunks.append(current.strip())
-        return chunks if chunks else [text[:max_chars]]
+        return chunks
 
     @staticmethod
     def _parse_frontmatter(text: str) -> Dict[str, Any]:
@@ -249,22 +249,28 @@ class DreamSearchIndex:
 
     @staticmethod
     def _escape_fts(query: str) -> str:
-        """Make query safe for FTS5 MATCH."""
-        # Remove FTS5 special chars, split into words, join with AND
-        import re
-        words = re.findall(r'\w+', query.lower())
+        """Make query safe for FTS5 MATCH.
+
+        Preserves technical tokens (C++, node.js, API/v2) by replacing
+        common separators with spaces, then extracting word-like tokens.
+        """
+        # Replace common technical chars with spaces instead of stripping
+        cleaned = re.sub(r'[+\-./@#]', ' ', query)
+        words = [w for w in cleaned.split() if len(w) > 0][:10]
         if not words:
             return ""
-        return " AND ".join(f'"{w}"' for w in words[:10])
+        return " AND ".join(f'"{w}"' for w in words)
 
     def _keyword_fallback(self, conn: sqlite3.Connection, query: str, limit: int) -> List[str]:
         """Simple keyword substring matching when FTS5 returns too few results."""
         words = [w.lower() for w in query.split() if len(w) > 2][:5]
         if not words:
             return []
+        max_scan = max(limit * 10, 100)
         with self._lock:
             rows = conn.execute(
-                "SELECT content FROM summary_chunks ORDER BY chunk_id"
+                "SELECT content FROM summary_chunks ORDER BY chunk_id LIMIT ?",
+                (max_scan,),
             ).fetchall()
         results = []
         for row in rows:
