@@ -132,9 +132,10 @@ pip install pytest
 python -m pytest tests/ -v
 ```
 
-37 tests cover:
+63 tests cover:
 - `config.py` — PlutonState serialization, atomic saves, consolidation thresholds, DreamPaths resolution, directory bootstrap
 - `search.py` — DreamSearchIndex rebuild, FTS5 search, chunk management, edge cases, bounded fallback
+- `provider.py` — Full lifecycle integration: initialize, system prompt, sync/state, tool calls, prefetch pipeline, shutdown, wiki analysis
 
 ### Project Structure
 
@@ -147,8 +148,10 @@ pluton/
   plugin.yaml        Plugin metadata for Hermes Agent
   config.example.yaml Example configuration
   tests/
+    conftest.py        Hermes mock setup (standalone test isolation)
     test_config.py   18 tests for config + state + paths
     test_search.py   19 tests for search index
+    test_integration.py 26 tests for provider lifecycle
 ```
 
 ## Design Principles
